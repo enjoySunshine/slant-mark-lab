@@ -210,6 +210,33 @@ export class VariationProcessor {
     }
 
     /**
+     * Builds the variationed points of a composite glyph that has no gvar variation
+     * record of its own. The components themselves are still transformed recursively,
+     * so the glyph follows the variation axes through its parts (e.g. a slant axis
+     * applied to the base glyph and the diacritic of an `o` with diaeresis).
+     * @param {Glyph} glyph - The composite glyph to transform.
+     * @param {Object} coords - Variation coordinates.
+     * @returns {Array<Object>} The transformed points.
+     */
+    transformCompositeGlyph(glyph, coords) {
+        const transformedPoints = [];
+        for (let c = 0; c < glyph.components.length; c++) {
+            const component = glyph.components[c];
+            // Skip circular component references instead of recursing forever.
+            if (this._transformingGlyphs && this._transformingGlyphs.has(component.glyphIndex)) {
+                continue;
+            }
+
+            const componentGlyph = this.font.glyphs.get(component.glyphIndex);
+            const transformedComponentGlyph = this.getTransform(componentGlyph, coords);
+            const componentPoints = transformedComponentGlyph.points || [];
+            transformedPoints.push(...transformPoints(componentPoints, copyComponent(component)));
+        }
+
+        return transformedPoints;
+    }
+
+    /**
      * Transforms glyph components based on variation data.
      * @param {Glyph} glyph - The composite glyph to transform.
      * @param {Array<Object>} transformedPoints - Points that are already transformed.
@@ -219,16 +246,25 @@ export class VariationProcessor {
      * @param {number} factor - The scaling factor for the transformation.
      */
     transformComponents(glyph, transformedPoints, coords, tuplePoints, header, factor) {
+        // With an empty point list the deltas cover every point of the glyph.
+        // For a composite those are the per-component anchor points (plus phantom
+        // points, which opentype.js does not model), so a delta is indexed by the
+        // component number directly.
+        const deltasForAllPoints = tuplePoints.length === 0;
         let pointsIndex = 0;
         for(let c = 0; c < glyph.components.length; c++) {
             const component = glyph.components[c];
             const componentGlyph = this.font.glyphs.get(component.glyphIndex);
             const componentTransform = copyComponent(component);
-            const deltaIndex = tuplePoints.indexOf(c);
+            // Otherwise the gvar point numbers index the components explicitly.
+            const deltaIndex = deltasForAllPoints ? c : tuplePoints.indexOf(c);
             if(deltaIndex > -1) {
                 componentTransform.dx += Math.round(header.deltas[deltaIndex] * factor);
                 componentTransform.dy += Math.round(header.deltasY[deltaIndex] * factor);
             }
+            // The component itself is always transformed recursively so that it
+            // follows the variation axes even when the composite only carries
+            // deltas for its component offsets (or none at all).
             const transformedComponentPoints = transformPoints(this.getTransform(componentGlyph, coords).points, componentTransform);
             transformedPoints.splice(pointsIndex, transformedComponentPoints.length, ...transformedComponentPoints);
             pointsIndex += componentGlyph.points.length;
@@ -370,7 +406,10 @@ export class VariationProcessor {
             glyph = this.font.glyphs.get(glyph);
         }
         const hasBlend = glyph.getBlendPath;
-        const hasPoints = !!(glyph.points && glyph.points.length);
+        const isCompositeGlyph = !!(glyph.isComposite && glyph.components && glyph.components.length);
+        // A composite glyph can carry no flattened points until its components are
+        // resolved, but it still has to be transformed through those components.
+        const hasPoints = !!(glyph.points && glyph.points.length) || isCompositeGlyph;
         let transformedGlyph = glyph;
         if (hasBlend || hasPoints) {
             if(!coords) {
@@ -382,6 +421,23 @@ export class VariationProcessor {
                 if(variationData) {
                     const glyphPoints = glyph.points;
                     let transformedPoints = this.applyTupleVariationStore(variationData, glyphPoints, coords, 'gvar', { glyph });
+                    transformedGlyph = new Glyph(Object.assign({}, glyph, {points: transformedPoints, path: getPath(transformedPoints)}));
+                } else if (isCompositeGlyph) {
+                    // A composite glyph without its own gvar record still has to follow
+                    // the variation axes through its (recursively transformed) components.
+                    if (!this._transformingGlyphs) {
+                        this._transformingGlyphs = new Set();
+                    }
+                    this._transformingGlyphs.add(glyph.index);
+                    let transformedPoints;
+                    try {
+                        transformedPoints = this.transformCompositeGlyph(glyph, coords);
+                    } finally {
+                        this._transformingGlyphs.delete(glyph.index);
+                        if (this._transformingGlyphs.size === 0) {
+                            this._transformingGlyphs = undefined;
+                        }
+                    }
                     transformedGlyph = new Glyph(Object.assign({}, glyph, {points: transformedPoints, path: getPath(transformedPoints)}));
                 }
             } else if (hasBlend) {

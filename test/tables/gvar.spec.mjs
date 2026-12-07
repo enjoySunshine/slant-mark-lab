@@ -121,7 +121,7 @@ describe('tables/gvar.mjs', function() {
     });
 
     it('correctly transforms composite glyphs', function() {
-        ['Comp'/*,'CompMissing'*/].forEach(n => {
+        ['Comp','CompMissing'].forEach(n => {
             const font = fonts[`gvarTest${n}`];
             const untransformedPathData =
                 'M171 500Q135 500 106.50 483.50Q78 467 62 438.50Q46 410 46 373L46 257' +
@@ -152,5 +152,45 @@ describe('tables/gvar.mjs', function() {
             font.variation.set({slnt: -9});
             assert.equal(font.glyphs.get(6).toPathData({}, font), transformedPathData);
         });
+    });
+
+    // A composite glyph without (or with an all-points) gvar record still has to
+    // follow the variation axes through its recursively transformed components.
+    it('slants composite glyphs with missing component variation data', function() {
+        const missing = fonts.gvarTestCompMissing;
+        const reference = fonts.gvarTestComp;
+        const fontSize = 1000;
+        const round1 = value => Math.round(value * 10) / 10;
+
+        function horizontalBounds(font, glyphIndex, slnt) {
+            const glyph = font.glyphs.get(glyphIndex);
+            const box = glyph.getPath(0, 0, fontSize, { variation: { slnt } }, font).getBoundingBox();
+            return [round1(box.x1), round1(box.x2)];
+        }
+
+        // gid 5 = o, gid 6 = odieresis, gid 2 = O, gid 3 = Odieresis
+        // The missing-record font must produce the same boxes as the reference font.
+        for (const slnt of [0, -9, -15]) {
+            for (const glyphIndex of [2, 3, 5, 6]) {
+                assert.deepEqual(
+                    horizontalBounds(missing, glyphIndex, slnt),
+                    horizontalBounds(reference, glyphIndex, slnt),
+                    `glyph ${glyphIndex} bounds at slnt ${slnt}`
+                );
+            }
+        }
+
+        // Upright instances are unchanged.
+        assert.deepEqual(horizontalBounds(missing, 5, 0), [61.3, 394.7]);
+        assert.deepEqual(horizontalBounds(missing, 6, 0), [61.3, 394.7]);
+
+        // Acceptance boxes measured at font size 1000 and slnt -15.
+        assert.deepEqual(horizontalBounds(missing, 6, -15), horizontalBounds(reference, 6, -15));
+        assert.equal(horizontalBounds(missing, 6, -15)[0], 35.6);
+        assert.equal(horizontalBounds(missing, 3, -15)[1], 563.8);
+        assert.deepEqual(horizontalBounds(missing, 5, -15), [35.6, 423.9]);
+
+        // The standalone base letters keep their existing slant.
+        assert.deepEqual(horizontalBounds(missing, 2, -15), [51.7, 541.7]);
     });
 });
